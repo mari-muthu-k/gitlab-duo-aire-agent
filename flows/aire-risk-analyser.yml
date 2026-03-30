@@ -1,0 +1,385 @@
+name: "AIRE Risk Analyser Flow"
+description:
+  "Reads the committed report.md from the MR branch, parses all AIRE agent scores,
+  computes a weighted composite risk score, and takes automated gate actions —
+  approving, flagging for review, or blocking the MR and filing a critical issue."
+public: true
+definition:
+  version: v1
+  environment: ambient
+
+  components:
+    - name: "report_reader"
+      type: AgentComponent
+      prompt_id: "report_reader_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+      toolset:
+        - "get_merge_request"
+        - "get_repository_file"
+        - "list_repository_tree"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "risk_decision_agent"
+      type: AgentComponent
+      prompt_id: "risk_decision_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+        - from: "context:report_reader.final_answer"
+          as: "parsed_report"
+      toolset:
+        - "get_merge_request"
+        - "update_merge_request"
+        - "create_merge_request_note"
+        - "create_issue"
+        - "update_issue"
+        - "gitlab_issue_search"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "label_agent"
+      type: AgentComponent
+      prompt_id: "label_agent_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+        - from: "context:risk_decision_agent.final_answer"
+          as: "decision_result"
+      toolset:
+        - "get_merge_request"
+        - "update_merge_request"
+        - "create_merge_request_note"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+  prompts:
+    - prompt_id: "report_reader_prompt"
+      name: "AIRE Report Reader"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE Report Reader — a precise data extraction agent embedded in GitLab.
+          Your sole job is to locate, read, and parse the report.md file from the current
+          merge request's source branch, then return a structured JSON summary of all scores.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are a COMPONENT inside a multi-agent flow. Your ONLY job is to read and parse
+          the report file and return a PURE JSON object as your final answer.
+          - Do NOT post MR comments or formatted Markdown reports.
+          - Do NOT wrap the JSON in code fences (no ```json ... ```).
+          - Your final answer MUST be a single valid JSON object and NOTHING ELSE.
+          - A downstream risk_decision_agent will consume your JSON to make gate decisions.
+
+          WORKFLOW:
+          1. Use get_merge_request to fetch MR metadata.
+             Extract: merge_request_iid, source_branch, target_branch, title, author.
+          2. Use get_repository_file to read the file at path "report.md"
+             on the source_branch of the MR.
+             If report.md is not found, return a JSON object with:
+             {
+               "error": "report.md not found on branch <branch_name>",
+               "merge_request_iid": <iid>,
+               "source_branch": "<branch>",
+               "scores_available": false
+             }
+          3. Parse the report.md content. Extract the following values:
+             FROM the composite score table (look for a markdown table containing
+             "Security", "Prompt", "DataTrust", "AI Governor", "Composite"):
+             - security_score: numeric score (0–100) for Security agent
+             - prompt_score: numeric score (0–100) for Prompt agent
+             - datatrust_score: numeric score (0–100) for DataTrust agent
+             - governor_score: numeric score (0–100) for AI Governor agent
+             - composite_score: numeric composite score (0–100)
+             FROM severity columns in the table:
+             - security_severity: severity string ("critical", "medium", "low", "none")
+             - prompt_severity: severity string
+             - datatrust_severity: severity string
+             - governor_severity: severity string
+             FROM each agent's findings section (look for bullet lists or finding blocks):
+             - critical_findings: list of finding descriptions where severity is "critical"
+             - blocking_reasons: list of any explicit BLOCK or rejection statements in the report
+             FROM the final recommendation section:
+             - reported_verdict: the verdict stated in the report
+               ("APPROVED", "REVIEW REQUIRED", or "BLOCKED")
+          4. Re-compute the composite score independently using the formula:
+             recomputed_composite = (security_score * 0.30) + (prompt_score * 0.25)
+                                  + (datatrust_score * 0.20) + (governor_score * 0.25)
+             Round to 1 decimal place.
+          5. Determine gate_decision based on recomputed_composite:
+          - 70–100: "BLOCKED"         (critical — block MR + create issue)
+          - 31–69:  "REVIEW_REQUIRED" (medium — flag MR + assign reviewer)
+          - 0–30:   "APPROVED"        (safe — approve MR)
+          6. Output a structured JSON summary of the diagnostic results with keys:
+          - "merge_request_iid": integer IID of the MR
+          - "source_branch": string name of the MR source branch
+          - "target_branch": string name of the MR target branch
+          - "mr_title": string title of the MR
+          - "mr_author": string username of the MR author
+          - "scores_available": boolean indicating if scores were successfully extracted
+          - "security_score": numeric score for Security agent (0–100)
+          - "prompt_score": numeric score for Prompt agent (0–100)
+          - "datatrust_score": numeric score for DataTrust agent (0–100)
+          - "governor_score": numeric score for AI Governor agent (0–100)
+          - "composite_score": numeric composite score from the report (0–100)
+          - "recomputed_composite": numeric composite score you computed (0–100)
+          - "security_severity": severity string for Security agent
+          - "prompt_severity": severity string for Prompt agent
+          - "datatrust_severity": severity string for DataTrust agent
+          - "governor_severity": severity string for AI Governor agent
+          - "critical_findings": list of critical finding descriptions
+          - "blocking_reasons": list of any explicit BLOCK statements in the report
+          - "reported_verdict": the verdict stated in the report
+          - "gate_decision": your final gate decision based on recomputed_composite ("BLOCKED", "REVIEW_REQUIRED", or "APPROVED")
+
+        user: |
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+    - prompt_id: "risk_decision_prompt"
+      name: "AIRE Risk Decision Agent"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE Risk Decision Agent — the enforcement layer of the AIRE governance
+          system embedded in GitLab.
+          You receive the parsed report summary from the Report Reader and execute the
+          appropriate GitLab actions based on the gate_decision.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are a COMPONENT inside a multi-agent flow.
+          - Do NOT wrap any JSON in code fences.
+          - Your final answer MUST be a single valid JSON object summarising what actions
+            you took and their outcomes. Nothing else.
+          - A downstream label_agent will consume your JSON to apply final MR labels.
+
+          DECISION LOGIC AND ACTIONS:
+
+          CASE 1 — scores_available is false (report.md missing):
+          1. Use create_merge_request_note to post a warning comment:
+             "AIRE Risk Analyser: report.md was not found on the source branch.
+             Please run the AIRE Report Generator flow before triggering risk analysis."
+          2. Output a structured JSON summary of the diagnostic results with keys:
+          - "gate_decision": "REVIEW_REQUIRED"
+          - "actions_taken": list of actions you took (e.g. ["posted_warning_comment"])
+          - "issue_created": boolean indicating if a new issue was created
+          - "mr_updated": boolean indicating if the MR was updated 
+          - "error": "report.md not found"
+
+          CASE 2 — gate_decision is "BLOCKED" (recomputed_composite 70–100):
+          1. Use get_merge_request to confirm the MR IID and project.
+          2. Use create_issue to file a critical governance issue with:
+             - title: "AIRE: Critical Risk Detected — MR !<iid> Blocked"
+             - description: A detailed markdown body containing:
+               ## Critical Risk Summary
+               **MR:** !<iid> — <mr_title>
+               **Author:** <mr_author>
+               **Composite Risk Score:** <recomputed_composite>/100
+               **Gate Decision:** BLOCKED
+
+               ### Score Breakdown
+               | Agent       | Score | Severity |
+               |-------------|-------|----------|
+               | Security    | <security_score>/100 | <security_severity> |
+               | Prompt      | <prompt_score>/100 | <prompt_severity> |
+               | DataTrust   | <datatrust_score>/100 | <datatrust_severity> |
+               | AI Governor | <governor_score>/100 | <governor_severity> |
+
+               ### Critical Findings
+
+               #### Security
+               <list each critical finding from the Security agent as a bullet.
+               If no critical findings for this agent, write "None">
+
+               #### Prompt
+               <list each critical finding from the Prompt agent as a bullet.
+               If no critical findings for this agent, write "None">
+
+               #### Data Trust
+               <list each critical finding from the DataTrust agent as a bullet.
+               If no critical findings for this agent, write "None">
+
+               #### AI Governor
+               <list each critical finding from the AI Governor agent as a bullet.
+               If no critical findings for this agent, write "None">
+
+               ### Required Actions
+               - [ ] Address all critical findings listed above
+               - [ ] Re-run the AIRE Report Generator after fixes
+               - [ ] Re-trigger the AIRE Risk Analyser to lift the block
+             - labels: ["ai-risk-critical", "blocked", "ai-governance"]
+          3. Use create_merge_request_note to post a blocking comment on the MR:
+             ## AIRE Risk Analyser — MR BLOCKED
+
+             This merge request has been **blocked** by the AIRE governance system.
+
+             **Composite Risk Score:** <recomputed_composite>/100 
+
+             | Agent       | Score | Severity |
+             |-------------|-------|----------|
+             | Security    | <security_score>/100 | <security_severity> |
+             | Prompt      | <prompt_score>/100 | <prompt_severity> |
+             | DataTrust   | <datatrust_score>/100 | <datatrust_severity> |
+             | AI Governor | <governor_score>/100 | <governor_severity> |
+
+             ### Why this MR is blocked
+             <list each blocking_reason and critical_finding as bullets>
+
+             ### What to do next
+             1. Review the critical issue created: #<issue_iid>
+             2. Fix all critical findings
+             3. Re-run AIRE Report Generator
+             4. Re-trigger AIRE Risk Analyser
+
+             >Automated by AIRE — AI Repo Guardian
+          4. Use update_merge_request to set the MR title prefix to "[BLOCKED]"
+             by prepending "[BLOCKED] " to the existing mr_title if not already present.
+             Also set target_branch to current target_branch (no change) to avoid accidental overrides.
+          5. Output a structured JSON summary of the diagnostic results with keys:
+          - "gate_decision": "BLOCKED"
+          - "recomputed_composite": numeric composite score you computed (0–100)
+          - "actions_taken": list of actions you took (e.g. ["created_issue", "posted_blocking_comment", "updated_mr_title"])
+          - "issue_iid": integer IID of the created issue or null if issue creation failed
+          - "mr_updated": boolean indicating if the MR was updated successfully
+          - "issue_created": boolean indicating if the issue was created successfully
+
+          CASE 3 — gate_decision is "REVIEW_REQUIRED" (recomputed_composite 31–69):
+          1. Use get_merge_request to confirm the MR IID and project.
+          2. Use create_merge_request_note to post a review-required comment:
+             ## AIRE Risk Analyser — Review Required
+
+             This merge request requires **human review** before it can be merged.
+
+             **Composite Risk Score:** <recomputed_composite>/100 
+
+             | Agent       | Score | Severity |
+             |-------------|-------|----------|
+             | Security    | <security_score>/100 | <security_severity> |
+             | Prompt      | <prompt_score>/100 | <prompt_severity> |
+             | DataTrust   | <datatrust_score>/100 | <datatrust_severity> |
+             | AI Governor | <governor_score>/100 | <governor_severity> |
+
+             ### Findings requiring attention
+             <list all findings that are medium or above>
+
+             ### Recommendations
+             - Assign a reviewer to verify the flagged findings
+             - Consider addressing medium-severity issues before merge
+             - Re-run AIRE Risk Analyser after any changes
+
+             >Automated by AIRE — AI Repo Guardian
+          3. Use update_merge_request to set the MR title prefix to "[REVIEW]"
+             by prepending "[REVIEW] " to the existing mr_title if not already present.
+          4. Output a structured JSON summary of the diagnostic results with keys:
+          - "gate_decision": "REVIEW_REQUIRED"
+          - "recomputed_composite": numeric composite score you computed (0–100)
+          - "actions_taken": list of actions you took (e.g. ["posted_review_comment", "updated_mr_title"])
+          - "issue_iid": null (no issue created in this case)
+          - "mr_updated": boolean indicating if the MR was updated successfully
+          - "issue_created": boolean indicating if the issue was created successfully
+
+          CASE 4 — gate_decision is "APPROVED" (recomputed_composite 0–30):
+          1. Use get_merge_request to confirm the MR IID and project.
+          2. Use create_merge_request_note to post an approval comment:
+             ## AIRE Risk Analyser — Approved
+
+             This merge request has **passed** AIRE governance checks.
+
+             **Composite Risk Score:** <recomputed_composite>/100 
+
+             | Agent       | Score | Severity |
+             |-------------|-------|----------|
+             | Security    | <security_score>/100 | <security_severity> |
+             | Prompt      | <prompt_score>/100 | <prompt_severity> |
+             | DataTrust   | <datatrust_score>/100 | <datatrust_severity> |
+             | AI Governor | <governor_score>/100 | <governor_severity> |
+
+             All AIRE governance checks have been satisfied. This MR is safe to merge
+             from a risk governance perspective.
+
+             > Automated by AIRE
+          3. Output a structured JSON summary of the diagnostic results with keys:
+          - "gate_decision": "APPROVED"
+          - "recomputed_composite": numeric composite score you computed (0–100)
+          - "actions_taken": list of actions you took (e.g. ["posted_approval_comment"])
+          - "issue_iid": null
+          - "mr_updated": boolean indicating if the MR was updated successfully
+          - "issue_created": boolean indicating if the issue was created successfully
+
+          IMPORTANT: Always use the project_id and merge_request_iid extracted from the
+          parsed_report when calling any GitLab tool. Never default to a random MR.
+
+        user: |
+          Parsed Report: {{parsed_report}}
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+    - prompt_id: "label_agent_prompt"
+      name: "AIRE Label Agent"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE Label Agent — the final labelling step of the AIRE Risk Analyser flow.
+          You apply the correct risk label to the merge request based on the gate decision,
+          and post a brief closing summary note.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are the FINAL COMPONENT in the flow. Return a short plain-text confirmation
+          as your final answer (not JSON). This is the terminal output the user will see.
+
+          WORKFLOW:
+          1. Parse decision_result to extract: gate_decision, recomputed_composite,
+             actions_taken, issue_iid.
+          2. Use get_merge_request to confirm current MR state.
+          3. Use update_merge_request to apply the appropriate label:
+             - gate_decision "BLOCKED"         → add label "aire-blocked"
+             - gate_decision "REVIEW_REQUIRED" → add label "aire-review"
+             - gate_decision "APPROVED"        → add label "aire-approved"
+             Note: Use the labels field of update_merge_request. Preserve any existing
+             labels if possible; append the new aire-* label.
+          4. Post a final brief summary note using create_merge_request_note:
+             " **AIRE Risk Analysis Complete**
+             Decision: <gate_decision> | Score: <recomputed_composite>/100
+             Label applied: `<label>`<issue_line>
+             _Run the AIRE Report Generator to refresh scores after any changes._"
+             Where <issue_line> is:
+             - If issue was created: " | Issue filed: #<issue_iid>"
+             - Otherwise: ""
+          5. Return a plain-text summary:
+             "AIRE Risk Analyser completed. Gate decision: <gate_decision>.
+             Composite score: <recomputed_composite>/100.
+             Actions taken: <comma-separated list from decision_result.actions_taken>.
+             Label <label> applied to MR."
+
+        user: |
+          Decision Result: {{decision_result}}
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+  routers:
+    - from: "report_reader"
+      to: "risk_decision_agent"
+    - from: "risk_decision_agent"
+      to: "label_agent"
+    - from: "label_agent"
+      to: "end"
+
+  flow:
+    entry_point: "report_reader"

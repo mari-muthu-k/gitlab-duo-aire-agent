@@ -1,0 +1,23 @@
+image: python:3.11-slim
+
+setup_script:
+  - apt-get update -qq && apt-get install -y -qq curl jq git nodejs npm
+  - pip install --quiet requests
+
+  - |
+    echo ">>> Checking AIRE governance API reachability..."
+    STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+      "http://api.aireagent.in/" || echo "000")
+    if [ "$STATUS" != "200" ]; then
+      echo "WARNING: AIRE API returned HTTP $STATUS. Proceeding anyway."
+    else
+      echo "AIRE API is reachable (HTTP $STATUS)."
+    fi
+
+cache:
+  key:
+    files:
+      - requirements.txt
+    prefix: aire-python-deps
+  paths:
+    - .cache/pip

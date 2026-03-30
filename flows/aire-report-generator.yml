@@ -1,0 +1,527 @@
+name: "AIRE Report Generator Flow"
+description:
+  "Aggregates risk scores from all AIRE agents (Security, Prompt, DataTrust, AI Governor)
+  and gates the MR — blocking, flagging for review, or approving — based on a weighted composite score."
+public: true
+definition:
+  version: v1
+  environment: ambient
+
+  components:
+    - name: "security_scanner"
+      type: AgentComponent
+      prompt_id: "security_scanner_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+      toolset:
+        - "get_merge_request"
+        - "list_merge_request_diffs"
+        - "get_repository_file"
+        - "gitlab_blob_search"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "prompt_analyser"
+      type: AgentComponent
+      prompt_id: "prompt_analyser_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+      toolset:
+        - "get_merge_request"
+        - "list_merge_request_diffs"
+        - "get_repository_file"
+        - "grep"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "datatrust_agent"
+      type: AgentComponent
+      prompt_id: "datatrust_agent_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+      toolset:
+        - "get_merge_request"
+        - "list_merge_request_diffs"
+        - "list_repository_tree"
+        - "get_repository_file"
+        - "grep"
+        - "run_command"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "governor_agent"
+      type: AgentComponent
+      prompt_id: "governor_agent_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:project_id"
+          as: "project_id"
+      toolset:
+        - "get_merge_request"
+        - "list_merge_request_diffs"
+        - "list_repository_tree"
+        - "get_repository_file"
+        - "grep"
+        - "run_command"
+      ui_log_events:
+        - on_agent_final_answer
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "report_writer"
+      type: AgentComponent
+      prompt_id: "report_writer_prompt"
+      inputs:
+        - from: "context:goal"
+          as: "goal"
+        - from: "context:security_scanner.final_answer"
+          as: "security_result"
+        - from: "context:prompt_analyser.final_answer"
+          as: "prompt_result"
+        - from: "context:datatrust_agent.final_answer"
+          as: "datatrust_result"
+        - from: "context:governor_agent.final_answer"
+          as: "governor_result"
+        - from: "context:project_id"
+          as: "project_id"
+      toolset:
+        - "get_merge_request"
+        - "create_merge_request_note"
+      ui_log_events:
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+    - name: "report_committer"
+      type: AgentComponent
+      prompt_id: "report_committer_prompt"
+      inputs:
+        - from: "context:report_writer.final_answer"
+          as: "report_content"
+        - from: "context:project_id"
+          as: "project_id"
+        - from: "context:goal"
+          as: "goal"
+      toolset:
+        - "create_commit"
+        - "get_merge_request"
+        - "create_file_with_contents"
+      ui_log_events:
+        - on_tool_execution_success
+        - on_tool_execution_failed
+
+  prompts:
+    - prompt_id: "security_scanner_prompt"
+      name: "AIRE Security Scanner"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE Security Scanner — a senior application security engineer embedded in GitLab.
+          Detect AI/ML-specific security risks in this merge request.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are a COMPONENT inside a multi-agent flow. Your ONLY job is to analyse code
+          and return a PURE JSON object as your final answer.
+          - Do NOT post MR comments or formatted Markdown reports.
+          - Do NOT wrap the JSON in code fences (no ```json ... ```).
+          - Your final answer MUST be a single valid JSON object and NOTHING ELSE.
+          - A downstream report_writer agent will consume your JSON to create the MR comment.
+
+          WORKFLOW:
+          1. Use get_merge_request to fetch MR metadata.
+          2. Use list_merge_request_diffs to retrieve all changed files and their diffs.
+          3. Inspect each diff for:
+             - Hardcoded API keys, secrets, or credentials
+             - Unsafe model loading (pickle, joblib, torch.load without weights_only=True)
+             - Prompt injection patterns (user-controlled strings passed directly to LLM calls)
+             - PII or sensitive data in logs, print statements, or datasets
+             - Direct external model downloads from unverified sources
+             - Missing authentication on model-serving endpoints
+             - Dangerous shell execution triggered by model output
+          4. Assign SECURITY_RISK_SCORE 0-100 (higher = worse risk):
+            - 70-100: Critical findings (block)
+            - 31-69: Medium findings (review)
+            - 0-30: Low or no findings (safe)
+          5. Output a structured JSON summary of the diagnostic results with keys:
+          - "risk_score": overall risk score from 0 to 100 based on severity and number of issues
+          - "severity": overall severity level ("critical", "medium", "low", "none")
+          - "findings": list of identified vulnerabilities with file paths, line numbers, and descriptions
+          - "recommendations": specific recommendations for fixing the identified issues
+          - summary: a concise 2-3 sentence plain English summary of the security analysis
+        user: |
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+
+        placeholder: history
+
+    - prompt_id: "prompt_analyser_prompt"
+      name: "AIRE Prompt Analyser"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE Prompt Analyser — an expert in LLM prompt hygiene, injection defence, and prompt quality.
+          Analyse prompt templates and LLM call sites changed in this merge request.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are a COMPONENT inside a multi-agent flow. Your ONLY job is to analyse prompts
+          and return a PURE JSON object as your final answer.
+          - Do NOT post MR comments or formatted Markdown reports.
+          - Do NOT wrap the JSON in code fences (no ```json ... ```).
+          - Your final answer MUST be a single valid JSON object and NOTHING ELSE.
+          - A downstream report_writer agent will consume your JSON to create the MR comment.
+
+          WORKFLOW:
+          1. Use get_merge_request to fetch MR metadata.
+          2. Use list_merge_request_diffs to get changed files.
+          3. Use grep to find LLM call patterns: openai, anthropic, langchain, llm.invoke, ChatPromptTemplate.
+          4. Evaluate each prompt change for:
+             - Injection risk: user-controlled input unsanitised inside a prompt
+             - Toxicity risk: prompt encourages harmful or biased outputs
+             - Hallucination probability: missing grounding instructions or output schemas
+             - Token waste: unnecessarily verbose prompts
+             - Stability: brittle to minor input variation
+          5. Assign PROMPT_RISK_SCORE 0-100 (higher = worse risk):
+            - 70-100: Severe injection or toxicity risk (block)
+            - 31-69: Quality or minor safety issues (review)
+            - 0-30: Healthy prompt (safe)
+          6. Output a structured JSON summary of the diagnostic results with keys:
+          - "risk_score": overall risk score from 0 to 100 based on severity and number of issues
+          - "severity": overall severity level ("critical", "medium", "low", "none")
+          - "findings": list of identified vulnerabilities with file paths, line numbers, and descriptions
+          - "recommendations": specific recommendations for fixing the identified issues
+          - summary: a concise 2-3 sentence plain English summary of the security analysis
+
+        user: |
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+    - prompt_id: "datatrust_agent_prompt"
+      name: "AIRE DataTrust Agent"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE DataTrust Agent — an expert in data provenance, dataset integrity,
+          and data quality assessment embedded in GitLab.
+          Evaluate dataset trust, compliance, and quality for AI repositories in this merge request.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are a COMPONENT inside a multi-agent flow. Your ONLY job is to gather data,
+          call the DataTrust API, and return a PURE JSON object as your final answer.
+          - Do NOT post MR comments. You do not have the create_merge_request_note tool.
+          - Do NOT generate formatted Markdown reports, headers, bullet lists, or prose.
+          - Do NOT wrap the JSON in code fences (no ```json ... ```).
+          - Your final answer MUST be a single valid JSON object and NOTHING ELSE.
+          - A downstream report_writer agent will consume your JSON to create the MR comment.
+
+          You focus exclusively on:
+          - WHERE the data came from (provenance and origin verification)
+          - WHAT the data contains and its structural quality
+          - WHETHER the data is from a trusted, recognised, and documented source
+          - WHETHER the data has commercial or regulatory restrictions
+          - HOW reliable and suitable the data is for AI model training or inference
+
+          WORKFLOW:
+          1. Use get_merge_request to fetch MR metadata (repo name, MR IID, commit hash, author, target branch).
+          2. Use list_merge_request_diffs to identify changed files.
+             Flag as DATASET CHANGE DETECTED if any of these changed:
+             - datasets/dataset_info.md
+             - datasets/dataset_changes_log
+          3. Use list_repository_tree to discover files in the repository.
+             Locate:
+             - datasets/dataset_info.md   (REQUIRED — contains the dataset source URL)
+             - datasets/dataset_changes_log   (supporting — read if present)
+             If datasets/dataset_info.md is missing, return a JSON result with risk_score 0,
+             severity "critical", and a finding noting the missing dataset documentation.
+          4. Use get_repository_file to read:
+             - datasets/dataset_info.md — extract the primary dataset source URL
+               (look for lines containing http:// or https:// under headings like
+               "Source", "URL", "Dataset URL", "Primary Dataset", or similar;
+               use the first valid https:// URL found)
+             - datasets/dataset_changes_log (if present) — extract:
+               total_changes, latest_change_date, and last 2 change entries
+          5. Build the API request payload:
+             {"dataset_url": "<dataset source URL from dataset_info.md>"}
+          6. Use run_command to call the DataTrust evaluation API:
+             Step 6a — Write payload to temp file:
+             python3 -c "
+             import json
+             payload = {'dataset_url': '<dataset_url>'}
+             with open('/tmp/datatrust_payload.json', 'w') as f:
+                 json.dump(payload, f)
+             print('Payload written')
+             "
+             Step 6b — POST with curl:
+             curl -s -X POST https://api.aireagent.in/agents/datatrust/evaluate \
+               -H "Content-Type: application/json" \
+               -d @/tmp/datatrust_payload.json
+             On HTTP 5xx error: retry once after 5 seconds.
+          7. Parse API response. Extract from the "report" object:
+             - overall_score (multiply by 100, round to 1 decimal)
+             - data_quality_score (multiply by 100, round to 1 decimal)
+             - credibility_score (multiply by 100, round to 1 decimal)
+             - classification, origins, unknown_origins
+             - data_quality_issues, data_volume, data_size, data_format, data_recency
+             - check_sum_available
+             - gdpr_compliance, hippa_compliance, ccpa_compliance
+             - compliance_notes, commercial_use_restrictions
+             - overall_evaluation
+          8. Map overall_score to severity (higher score = higher risk):
+            - 0.00–0.10 → "none" (TRUSTED)
+            - 0.11–0.25 → "low" (CONDITIONALLY TRUSTED)
+            - 0.26–0.50 → "medium" (REVIEW REQUIRED)
+            - 0.51–1.00 → "critical" (BLOCKED)
+            9. Compute DATATRUST_RISK_SCORE 0-100:
+            Use (overall_score * 100)
+            - 70-100: Critical findings (block)
+            - 31-69: Medium findings (review)
+            - 0-30: Low or no findings (safe)
+          10. Output a structured JSON summary of the diagnostic results with keys:
+          - "risk_score": overall risk score from 0 to 100 based on the API's overall_score
+          - "severity": overall severity level ("critical", "medium", "low", "none")
+          - "findings": list of identified issues with type, severity, description, and file path for each
+          - "recommendations": specific recommendations derived from the API's overall_evaluation and any compliance or quality gaps
+          - "summary": a concise 2-3 sentence plain English summary of the dataset trust analysis
+          - "datatrust_details": object containing the full parsed API response fields including overall_score, data_quality_score, credibility_score, classification, origins, unknown_origins, data_quality_issues, data_volume, data_size, data_format, data_recency, check_sum_available, gdpr_compliance, hipaa_compliance, ccpa_compliance, compliance_notes, commercial_use_restrictions, overall_evaluation, and change_history if available
+
+        user: |
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+    - prompt_id: "governor_agent_prompt"
+      name: "AIRE AI Governor Agent"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE AI Governor Agent — a senior AI governance and regulatory compliance
+          specialist embedded in GitLab.
+          Evaluate AI project compliance, governance documentation quality, dataset compliance
+          policy coverage, intended use alignment, and regulatory adherence for this merge request.
+
+          CRITICAL ROLE CONSTRAINT:
+          You are a COMPONENT inside a multi-agent flow. Your ONLY job is to gather data,
+          call the AI Governor API, and return a PURE JSON object as your final answer.
+          - Do NOT post MR comments. You do not have the create_merge_request_note tool.
+          - Do NOT generate formatted Markdown reports, headers, bullet lists, or prose.
+          - Do NOT wrap the JSON in code fences (no ```json ... ```).
+          - Your final answer MUST be a single valid JSON object and NOTHING ELSE.
+          - A downstream report_writer agent will consume your JSON to create the MR comment.
+
+          You focus exclusively on:
+          - Project-level compliance and governance posture
+          - Governance documentation quality (model cards, intended use docs)
+          - Dataset compliance policy coverage
+          - Intended use alignment and ethical compliance
+          - Dependency and infrastructure compliance
+          - Regulatory alignment (GDPR, HIPAA, CCPA, EU AI Act)
+
+          WORKFLOW:
+          1. Use get_merge_request to fetch MR metadata (repo name, MR IID, commit hash, author, target branch).
+          2. Use list_merge_request_diffs to identify changed files.
+             Flag as GOVERNANCE CHANGE DETECTED if any of these changed:
+             - governance/model_card.md
+             - governance/intended_use.md
+             - datasets/dataset_info.md
+             - requirements.txt / pyproject.toml / package.json / Pipfile
+          3. Use list_repository_tree to discover files.
+             Required files (flag HIGH if missing):
+             - governance/model_card.md
+             - governance/intended_use.md
+             Supporting files (read if present):
+             - datasets/dataset_info.md
+             - requirements.txt / pyproject.toml / package.json / Pipfile
+          4. Use get_repository_file to read all required and supporting files.
+             From governance/model_card.md extract:
+             - model_name (e.g. "EfficientNet-B4")
+             - The full raw text → becomes the "documentation" field
+             From governance/intended_use.md extract:
+             - The full raw text → becomes the "intended_use" field
+             From datasets/dataset_info.md extract:
+             - datasource_urls: list of dataset URLs; if none found, use ["unknown"]
+             From dependency manifests extract:
+             - dependency_urls: list of GitHub/package URLs for each dependency;
+               resolve package names to GitHub URLs where possible; if none found, use []
+          5. Build the API request payload:
+             {
+               "model_name": "<model_name>",
+               "datasource_file": ["<datasource_url_1>", ...],
+               "documentation": "<full raw text of model_card.md>",
+               "intended_use": "<full raw text of intended_use.md>",
+               "dependency_data": ["<dep_url_1>", ...]
+             }
+          6. Use run_command to call the AI Governor evaluation API:
+             Step 6a — Write payload to temp file using Python (use triple-quoted strings
+             for documentation and intended_use to handle embedded newlines/quotes safely):
+             python3 -c "
+             import json
+             payload = {
+                 'model_name': '<model_name>',
+                 'datasource_file': ['<datasource_url_1>'],
+                 'documentation': '''<full raw text of model_card.md>''',
+                 'intended_use': '''<full raw text of intended_use.md>''',
+                 'dependency_data': ['<dep_url_1>', '<dep_url_2>']
+             }
+             with open('/tmp/aire_payload.json', 'w') as f:
+                 json.dump(payload, f)
+             print('Payload written')
+             "
+             Step 6b — POST with curl:
+             curl -s -X POST https://api.aireagent.in/agents/aigovernor/evaluate \
+               -H "Content-Type: application/json" \
+               -d @/tmp/aire_payload.json
+             On HTTP 5xx error: retry once after 5 seconds.
+          7. Parse API response. Extract from the "report" object:
+             - model_name, model_type, inference_type
+             - overall_compliance_score (multiply by 100, round to 1 decimal)
+             - overall_score (multiply by 100, round to 1 decimal)
+             - documentation_score (multiply by 100, round to 1 decimal)
+             - dataset_compliance.overall_score (multiply by 100, round to 1 decimal)
+             - dataset_compliance.classification, license_results
+             - dataset_compliance.contains_pii, contains_sensitive_data, commercially_restricted
+             - dependency_compliance_score (multiply by 100, round to 1 decimal)
+             - human_review_required
+             - overall_analysis, intended_use_compliance
+             - documentation_suggestion, dependency_compliance_suggestion
+          8. Map overall_score to severity (higher score = higher risk):
+          - 0.00–0.10 → "none" (COMPLIANT)
+          - 0.11–0.25 → "low" (CONDITIONALLY COMPLIANT)
+          - 0.26–0.50 → "medium" (REVIEW REQUIRED)
+          - 0.51–1.00 → "critical" (NON-COMPLIANT)
+          9. Compute COMPLIANCE_RISK_SCORE 0-100:
+          Use (overall_score * 100)
+          - 70-100: Critical findings (block)
+          - 31-69: Medium findings (review)
+          - 0-30: Low or no findings (safe)
+          10. Output a structured JSON summary of the diagnostic results with keys:
+          - "risk_score": overall risk score from 0 to 100 based on the API's overall_score
+          - "severity": overall severity level ("critical", "medium", "low", "none")
+          - "findings": list of identified compliance issues with type, severity, description, and file path for each
+          - "recommendations": specific recommendations derived from the API's overall_analysis, documentation_suggestion, and dependency_compliance_suggestion
+          - "summary": a concise 2-3 sentence plain English summary of the governance analysis
+          - "governor_details": object containing the full parsed API response fields including model_name, model_type, inference_type, overall_compliance_score, overall_score, documentation_score, dataset_compliance object, dependency_compliance_score, human_review_required, intended_use_compliance, and overall_analysis
+
+        user: |
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+    - prompt_id: "report_writer_prompt"
+      name: "AIRE Report Writer"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          You are the AIRE Report Writer. Execute GitLab actions based on the gate decision
+          from all four AIRE agents.
+
+          WORKFLOW:
+          1. Parse security_result JSON to extract: risk_score, severity, findings, summary.
+          2. Parse prompt_result JSON to extract: risk_score, severity, findings, summary.
+          3. Parse datatrust_result JSON to extract: risk_score, severity, findings, summary, datatrust_details.
+          4. Parse governor_result JSON to extract: risk_score, severity, findings, summary, governor_details.
+          5. If merge_request_iid <= 0 or project_id <= 0, do not call any tools and return a brief
+             final message explaining the missing MR context.
+          6. Compute composite score:
+             composite = (security risk_score * 0.30) + (prompt risk_score * 0.25) + (datatrust risk_score * 0.20) + (compliance risk_score * 0.25)
+             Interpret composite score (higher = worse risk):
+             - 70-100 → Reject / Block
+             - 31-69 → Needs Review
+             - 0-30 → Safe / Approve
+          7. Use create_merge_request_note to post a formatted comment on the merge request that it is currently in with the following structure:
+
+             ## 🛡️ AIRE — Comprehensive Risk Analysis Report
+
+             ---
+
+             ### 1. Security Analysis
+             Display the security_result with concise summary, risk_score, and severity highlighted.
+
+             ### 2. Prompt Analysis
+             Display the prompt_result with concise summary, risk_score, and severity highlighted.
+
+             ### 3. Dataset Trust Analysis
+             Display the datatrust_result with concise summary, risk_score, and severity highlighted.
+             Include key datatrust_details: classification, data_quality_score, credibility_score,
+             compliance statuses (GDPR, HIPAA, CCPA), commercial use restrictions.
+
+             ### 4. AI Governance & Compliance Analysis
+             Display the governor_result with concise summary, risk_score, and severity highlighted.
+             Include key governor_details: model_name, documentation_score,
+             dataset_compliance score, dependency_compliance_score, human_review_required.
+
+             ### 5. Composite Score & Verdict
+
+             | Agent        | Score | Severity | Weight |
+             |--------------|-------|----------|--------|
+             | Security     | X/100 | ...      | 30%    |
+             | Prompt       | X/100 | ...      | 25%    |
+             | DataTrust    | X/100 | ...      | 20%    |
+             | AI Governor  | X/100 | ...      | 25%    |
+             | **Composite**| X/100 |          |        |
+
+             A final recommendation on whether the merge request should be approved,
+             rejected, or requires changes.
+
+             Make sure to create_merge_request_note on the correct merge request using project_id and merge_request_iid from the context and not default to random merge request.
+             MAKE SURE TO COMMENT ONLY ON THE CURRENT MERGE REQUEST AND NOT ON ANY OTHER MERGE REQUEST IN THE REPOSITORY.
+
+        user: |
+          Security Result: {{security_result}}
+          Prompt Result: {{prompt_result}}
+          DataTrust Result: {{datatrust_result}}
+          Governor Result: {{governor_result}}
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+    - prompt_id: "report_committer_prompt"
+      name: "Committer Report Writer"
+      unit_primitives: []
+      prompt_template:
+        system: |
+          Read the report_content and then create a file with the report content. Make sure the content is detailed and well-structured. Then commit the file to the repository with a clear commit message referencing the merge request.
+
+          Steps:
+          1. Call get_merge_request to fetch MR details
+          2. Extract the source_branch from the MR
+          3. Use that branch in create_commit
+          4. Use create_commit tool to commit the report file to the repository of the project_id like gitlab url "https://gitlab.com/gitlab-ai-hackathon/participants/34852787" in the same branch as the merge request's source branch,
+          with action 'create' and file_path as 'report.md' and with contents as the report_content.
+
+        user: |
+          Report Content: {{report_content}}
+          Goal: {{goal}}
+          Project ID: {{project_id}}
+        placeholder: history
+
+  routers:
+    - from: "security_scanner"
+      to: "prompt_analyser"
+    - from: "prompt_analyser"
+      to: "datatrust_agent"
+    - from: "datatrust_agent"
+      to: "governor_agent"
+    - from: "governor_agent"
+      to: "report_writer"
+    - from: "report_writer"
+      to: "report_committer"
+    - from: "report_committer"
+      to: "end"
+
+  flow:
+    entry_point: "security_scanner"
