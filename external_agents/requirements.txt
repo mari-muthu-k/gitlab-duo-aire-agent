@@ -1,0 +1,40 @@
+# AIRE — AI Governor Agent
+# Pinned versions for reproducible production builds
+
+# ── LangChain 1.x ─────────────────────────────────────────────
+langchain==1.2.12
+langchain-core==1.2.19
+langchain-google-genai==4.2.1
+langchain-google-vertexai==3.2.2
+
+# ── FastAPI stack ─────────────────────────────────────────────
+fastapi==0.135.1
+uvicorn[standard]==0.34.0
+pydantic==2.12.5
+pydantic-settings==2.9.1
+starlette==0.52.1
+
+# ── HTTP ──────────────────────────────────────────────────────
+httpx==0.28.1
+
+# ── Cache ─────────────────────────────────────────────────────
+redis==5.2.1
+
+# ── Retry ─────────────────────────────────────────────────────
+tenacity==9.1.4
+
+# ── Google Cloud ──────────────────────────────────────────────
+google-cloud-aiplatform==1.141.0
+google-genai==1.68.0
+
+# ── Logging ───────────────────────────────────────────────────
+python-json-logger==3.3.0
+
+# ── Utilities ─────────────────────────────────────────────────
+orjson==3.11.7
+python-dateutil==2.9.0.post0
+
+# ── Testing ───────────────────────────────────────────────────
+pytest
+pytest-asyncio
+pytest-cov
