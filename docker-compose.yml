@@ -1,0 +1,49 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports: ["6379:6379"]
+    volumes: [redis_data:/data]
+    command: redis-server --save 60 1 --loglevel warning
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    container_name: aire-api
+    build: { context: ./external_agents, target: runtime }
+    restart: unless-stopped
+    ports: ["8000:8000"]
+    env_file: .env
+    volumes:
+      - ./credentials/credentials.json:/app/credentials/credentials.json
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  nginx:
+    container_name: aire-nginx
+    build: { context: ./nginx }
+    environment:
+            - CERTBOT_EMAIL=marimuthu04032002@gmail.com
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - api
+    volumes:
+      - ./ssl:/etc/letsencrypt
+
+volumes:
+  redis_data:
